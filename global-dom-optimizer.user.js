@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Global DOM Optimizer
 // @namespace    arkflame.global-dom-optimizer
-// @version      0.0.9
+// @version      0.0.10
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI5IiBmaWxsPSIjMGQxNTFjIi8+PHBhdGggZD0iTTMyIDg5QzMwIDU0IDQ5IDM0IDEwMiAyNWMwIDQ2LTIyIDc1LTU5IDcyLTQtMTEtNS0yNSAwLTM3LTcgMTAtMTEgMjAtMTEgMjlaIiBmaWxsPSIjMWZlNzc5Ii8+PHBhdGggZD0iTTI1IDEwNkMzMyA3NyA1MSA1NSA4MyA0MiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNTNmZjliIiBzdHJva2Utd2lkdGg9IjciIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg==
 // @description  Skip rendering for off-screen blocks on long pages via viewport-aware content-visibility containment — the DOM stays intact, no data collection.
 // @author       LucianoSkx - Violentmonkey port based on the original Global DOM Optimizer browser extension by ArkFlame Studios (https://arkflame.com)
@@ -37,6 +37,9 @@
   const cellSize = 512, regions = new Map(), indexed = new WeakMap(), nearRecheck = new Map();
   let activeScrollRoot = null, fullRetries = 0;
   let scrollableCache = new WeakMap();
+  let styleCache = new WeakMap();
+  let idleRounds = 0;
+  const cs = el => { let s = styleCache.get(el); if (!s) { s = getComputedStyle(el); styleCache.set(el, s); } return s; };
   const listeningRoots = new Set();
   const reasons = {};
 
@@ -136,14 +139,12 @@
   function remove(e) {
     if (!applied.has(e)) return;
     io?.unobserve(e);
-    const wasFar=e.hasAttribute(FAR);
     e.removeAttribute(ATTR); e.removeAttribute(FAR);
     const o=originals.get(e);
     if (o) {
       if (o.had) e.style.setProperty(SIZE,o.value,o.priority);
       else e.style.removeProperty(SIZE);
     }
-    if (wasFar) {farCount=Math.max(0,farCount-1);hiddenHeight=Math.max(0,hiddenHeight-(blockHeights.get(e)||0));}
     applied.delete(e);
   }
   // Resize/toggle dão outra chance a blocos que sofreram rollback de geometria
@@ -153,8 +154,11 @@
     for (const root of listeningRoots) root.removeEventListener('scroll',onRegionScroll);
     listeningRoots.clear();regions.clear();nearRecheck.clear();activeScrollRoot=null;
   }
-  function cancel() {generation++;if(scheduled)clearTimeout(scheduled);if(pendingRescan)clearTimeout(pendingRescan);pendingRescan=0;scheduled=0;running=false;dirtyRoots.clear();fullRescan=true;resetRegions();fullRetries=0;if(regionTimer)cancelAnimationFrame(regionTimer);regionTimer=0;}
-  function updateFar() {
+  function cancel() {generation++;if(scheduled)clearTimeout(scheduled);if(pendingRescan)clearTimeout(pendingRescan);pendingRescan=0;scheduled=0;running=false;dirtyRoots.clear();fullRescan=true;idleRounds=0;resetRegions();fullRetries=0;if(regionTimer)cancelAnimationFrame(regionTimer);regionTimer=0;}
+  function updateFar(remeasure) {
+    farCount=0;hiddenHeight=0;
+    for (const e of applied) if (e.hasAttribute(FAR)) { farCount++; hiddenHeight+=blockHeights.get(e)||0; }
+    if (remeasure && activeScrollRoot?.isConnected) totalScrollHeight=activeScrollRoot.scrollHeight||totalScrollHeight;
     stats.far=farCount;
     stats.hiddenHeight=Math.round(hiddenHeight);
     stats.coverage=totalScrollHeight>0?Math.min(100,Math.round(hiddenHeight*100/totalScrollHeight)):0;
@@ -165,7 +169,7 @@
     for (const ent of events) {
       if (!applied.has(ent.target)) continue;
       const hide=!ent.isIntersecting && !ent.target.contains(document.activeElement);
-      if(ent.target.hasAttribute(FAR)!==hide){ent.target.toggleAttribute(FAR,hide);farCount+=hide?1:-1;hiddenHeight+= (hide?1:-1)*(blockHeights.get(ent.target)||0);}
+      if(ent.target.hasAttribute(FAR)!==hide) ent.target.toggleAttribute(FAR,hide);
     }
     updateFar();
     if (applied.size) stats.reason=`Containment active (${stats.far} blocks explicitly skipped)`;
@@ -174,7 +178,6 @@
   function observer() {
     io?.disconnect();
     io = new IntersectionObserver(intersection,{root:null,rootMargin:'0px',scrollMargin:'96px 0px 96px 0px',threshold:0});
-    farCount=0;hiddenHeight=0;
     for (const e of applied) {
       e.removeAttribute(FAR);
       io.observe(e);
@@ -194,9 +197,10 @@
     }
     return result;
   }
-  function contentLength(e) {
-    if (e.childElementCount>12 && !LEAF.has(e.tagName)) return 0;
-    return (e.textContent||'').trim().length;
+  function hasText(e) {
+    if (e.childElementCount>12 && !LEAF.has(e.tagName)) return false;
+    if (typeof TreeWalker === 'function') { const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) if (n.textContent.trim()) return true; return false; }
+    return !!(e.textContent||'').trim();
   }
   function hasBlockChildren(e) {
     return !!e.querySelector(CANDIDATES + ',table,details,summary,hr');
@@ -207,14 +211,14 @@
     const leaf=LEAF.has(e.tagName);
     if (!leaf && !containerTags.has(e.tagName)) return reject('notCandidate');
     if (e.closest(OUTSIDE)) return reject('navigationOrEditable');
-    if (e.contains(document.activeElement) && document.activeElement!==document.body) return reject('focused');
-    if (e.querySelector(UNSAFE)) return reject('interactive');
+    const ae=document.activeElement;
+    if (ae && ae!==document.body && e.contains(ae)) return reject('focused');
+    if (e.childElementCount>0 && e.querySelector(UNSAFE)) return reject('interactive');
     const lastEdit=edited.get(e);
     if (lastEdit && stamp()-lastEdit<850) { const sc=scrollParent(e);cacheCandidate(e,sc);nearRecheck.set(e,true);return reject('recentlyEdited'); }
-    if (!leaf && !(e.tagName==='FIGURE' && e.querySelector('img,picture,svg')) && hasBlockChildren(e)) return reject('hasIndependentChildren');
-    const len=contentLength(e);
-    const media=!leaf && !!e.querySelector('img,svg,picture') && e.childElementCount<=5;
-    if (!len && !media) return reject('emptyText');
+    if (!leaf && e.childElementCount>0 && !(e.tagName==='FIGURE' && e.querySelector('img,picture,svg')) && hasBlockChildren(e)) return reject('hasIndependentChildren');
+    const media=!leaf && e.childElementCount>0 && e.childElementCount<=5 && !!e.querySelector('img,svg,picture');
+    if (!media && !hasText(e)) return reject('emptyText');
 
     const s=getComputedStyle(e);
     if (!['block','flow-root','list-item','flex'].includes(s.display) ||
@@ -226,14 +230,14 @@
         /scroll|auto/.test(s.overflowY) || /scroll|auto/.test(s.overflowX)) return reject('layoutStyle');
     const parent=e.parentElement;
     if (parent) {
-      const ps=getComputedStyle(parent);
+      const ps=cs(parent);
       if ((ps.display==='grid' && ps.gridTemplateColumns.split(' ').filter(Boolean).length>1) ||
           (ps.display==='flex' && ps.flexDirection.startsWith('row') && parent.childElementCount>1)) return reject('directMultiColumnItem');
     }
     if (!leaf && e.firstElementChild && e.lastElementChild &&
         !['flow-root','flex'].includes(s.display) && s.overflowY==='visible' &&
         !(['paddingTop','paddingBottom','borderTopWidth','borderBottomWidth'].some(k=>px(s[k])>0)) &&
-        (px(getComputedStyle(e.firstElementChild).marginTop)>0 || px(getComputedStyle(e.lastElementChild).marginBottom)>0)) return reject('marginCollapse');
+        (px(cs(e.firstElementChild).marginTop)>0 || px(cs(e.lastElementChild).marginBottom)>0)) return reject('marginCollapse');
     const rect=e.getBoundingClientRect();
     if (rect.width<55 || rect.height<9 || rect.height>100000) return reject('notMeasurable');
     const scroller=scrollParent(e),view=scrollView(scroller);
@@ -282,6 +286,7 @@
     else if (stats.contained) stats.reason='Native containment enabled';
     else if (reasons.geometryRollback) stats.reason='Scroll geometry changed; unsafe containment reverted';
     else stats.reason='No safe offscreen blocks; see rejection diagnostics';
+    idleRounds = stats.added>0 ? 0 : idleRounds+1;
     stats.rejections=Object.fromEntries(Object.entries(reasons).sort((a,b)=>b[1]-a[1]).slice(0,7));stats.cachedRegions=[...regions.values()].reduce((a,m)=>a+m.size,0);if(stats.scanType==='full')stats.fullScans++;else stats.localScans++;
     stats.scrollRoot=summary;
     refreshOverlay();
@@ -289,7 +294,7 @@
   function scan() {
     scheduled=0;
     if (!active() || running || !document.body) return;
-    running=true;scrollableCache=new WeakMap();const id=++generation,start=stamp();
+    running=true;scrollableCache=new WeakMap();styleCache=new WeakMap();const id=++generation,start=stamp();
     const all=fullRescan;const scope=all?roots():[...dirtyRoots];
     dirtyRoots.clear();fullRescan=false;
     let workMs=0;
@@ -298,7 +303,6 @@
     try { if (lastUrl!==location.href) {removeAll();lastUrl=location.href;fullRescan=true;}
       blocks=collect(scope);stats.scanType=all?'full':'local';stats.scanned=blocks.length;stats.eligible=0;stats.added=0;
       for (const e of applied) if(!e.isConnected || !e.hasAttribute(ATTR)){
-          if(e.hasAttribute(FAR)) {farCount=Math.max(0,farCount-1);hiddenHeight=Math.max(0,hiddenHeight-(blockHeights.get(e)||0));}
           applied.delete(e);
         }
     } catch (err) {running=false;stats.reason=`Collection error: ${err?.name||'unknown'}`;refreshOverlay();return;}
@@ -460,6 +464,7 @@
             '</div>' +
             '<div class="detail-row"><span>Full / scoped</span><span data-s="scanTypes">—</span></div>' +
             '<div class="detail-row"><span>Scroll root</span><span data-s="scrollRoot">—</span></div>' +
+          '<div class="detail-row"><span>Top rejections</span><span data-s="rejections">—</span></div>' +
           '</div>' +
           '<footer><span class="host" id="hostEl"></span><span class="reason" id="reasonEl"></span></footer>' +
         '</section>' +
@@ -490,6 +495,7 @@
 
   function refreshOverlay() {
     if (!overlayHost || !pollId) return; // painel fechado: nada para pintar
+    updateFar(true);
     const shadow = overlayHost.shadowRoot;
     const on = active();
     const coverage = on ? Math.max(0,Math.min(100,Number(stats.coverage)||0)) : 0;
@@ -506,6 +512,7 @@
     setStat('scanTypes', `${n(stats.fullScans)} / ${n(stats.localScans)}`);
     const sr = stats.scrollRoot || '—';
     setStat('scrollRoot', sr);
+    setStat('rejections', stats.rejections ? (Object.entries(stats.rejections).map(function(kv){return kv[0]+' '+n(kv[1]);}).join(' · ') || '—') : '—');
     shadow.querySelector('[data-s="scrollRoot"]').title = sr;
     setTxt('#hostEl', host() || 'unknown');
     setTxt('#reasonEl', !settings.enabled ? 'Paused' : siteExcluded() ? 'Excluded' : stats.reason || 'Ready');
@@ -568,11 +575,12 @@
       lastMutationAt=stamp();
       if(pendingRescan) return;
       const flush=()=>{
-        const remaining=950-(stamp()-lastMutationAt);
+        const quiet=Math.min(950*(1<<Math.min(idleRounds,3)),7600);
+        const remaining=quiet-(stamp()-lastMutationAt);
         if(remaining>0){pendingRescan=setTimeout(flush,remaining);return;}
         pendingRescan=0;schedule(100);
       };
-      pendingRescan=setTimeout(flush,950);
+      pendingRescan=setTimeout(flush,Math.min(950*(1<<Math.min(idleRounds,3)),7600));
     }
     watcher.observe(document.body,{subtree:true,childList:true,characterData:true});
     addEventListener('scroll',onRegionScroll,{passive:true});
